@@ -1,0 +1,475 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <mbedtls/sha256.h>
+
+#include "DusterLink.h"
+#include "Secret.h"
+
+// Waveshare ESP32-S3-Relay-1CH: реле GPIO47, свободные линии SH1.0 — GPIO1 и GPIO2.
+static const int RELAY_PIN = 47;
+static const int WIEGAND_D0 = 1;
+static const int WIEGAND_D1 = 2;
+static const int RS485_RX = 18;
+static const int RS485_TX = 17;
+static const int RS485_EN = 21;
+
+static const char* FW = "1.0.0";
+
+Preferences prefs;
+WiFiClientSecure net;
+DusterLink link;
+DusterMessage incoming;
+
+String serialLine;
+uint32_t relayOffAt = 0;
+uint32_t lastPoll = 0;
+uint32_t lastBeat = 0;
+uint32_t lastWifi = 0;
+String lastTag;
+uint32_t lastTagAt = 0;
+
+volatile uint64_t wgBits = 0;
+volatile int wgCount = 0;
+volatile uint32_t wgLastUs = 0;
+portMUX_TYPE wgMux = portMUX_INITIALIZER_UNLOCKED;
+
+struct PendingEvent {
+  char command[24];
+  char json[480];
+  bool used;
+};
+
+PendingEvent pending[4];
+
+void IRAM_ATTR onD0() {
+  portENTER_CRITICAL_ISR(&wgMux);
+  wgBits <<= 1;
+  wgCount++;
+  wgLastUs = micros();
+  portEXIT_CRITICAL_ISR(&wgMux);
+}
+
+void IRAM_ATTR onD1() {
+  portENTER_CRITICAL_ISR(&wgMux);
+  wgBits = (wgBits << 1) | 1;
+  wgCount++;
+  wgLastUs = micros();
+  portEXIT_CRITICAL_ISR(&wgMux);
+}
+
+String macHex() {
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  mac.toUpperCase();
+  return mac;
+}
+
+String deviceId() {
+  String salt = prefs.getString("salt", "");
+  if (salt.length() == 0) return "";
+  String payload = macHex() + ":" + salt;
+  uint8_t hash[32];
+  mbedtls_sha256((const unsigned char*)payload.c_str(), payload.length(), hash, 0);
+  char out[11];
+  for (int i = 0; i < 5; i++) sprintf(out + i * 2, "%02X", hash[i]);
+  out[10] = 0;
+  return String(out);
+}
+
+void enqueue(const char* command, const String& json) {
+  for (int i = 0; i < 4; i++) {
+    if (pending[i].used) continue;
+    strncpy(pending[i].command, command, sizeof(pending[i].command) - 1);
+    pending[i].command[sizeof(pending[i].command) - 1] = 0;
+    json.toCharArray(pending[i].json, sizeof(pending[i].json));
+    pending[i].used = true;
+    return;
+  }
+  Serial.println("Очередь событий полна");
+}
+
+bool tagAllowed(const String& tag) {
+  File file = LittleFS.open("/tags.txt", "r");
+  if (!file) return false;
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    line.trim();
+    if (line.equalsIgnoreCase(tag)) {
+      file.close();
+      return true;
+    }
+  }
+  file.close();
+  return false;
+}
+
+int tagCount() {
+  File file = LittleFS.open("/tags.txt", "r");
+  if (!file) return 0;
+  int count = 0;
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    line.trim();
+    if (line.length() > 0) count++;
+  }
+  file.close();
+  return count;
+}
+
+void replaceTags(const char* json) {
+  const char* key = strstr(json, "\"tags\"");
+  File file = LittleFS.open("/tags.txt", "w");
+  if (!file) return;
+  if (key != nullptr) {
+    const char* cursor = strchr(key, '[');
+    if (cursor != nullptr) {
+      cursor++;
+      while (*cursor && *cursor != ']') {
+        if (*cursor == '"') {
+          cursor++;
+          const char* end = strchr(cursor, '"');
+          if (end == nullptr) break;
+          file.write((const uint8_t*)cursor, end - cursor);
+          file.print('\n');
+          cursor = end + 1;
+        } else {
+          cursor++;
+        }
+      }
+    }
+  }
+  file.close();
+}
+
+long jsonLong(const char* json, const char* key) {
+  String pattern = String("\"") + key + "\"";
+  const char* found = strstr(json, pattern.c_str());
+  if (found == nullptr) return -1;
+  found = strchr(found, ':');
+  if (found == nullptr) return -1;
+  return atol(found + 1);
+}
+
+String jsonString(const char* json, const char* key) {
+  String pattern = String("\"") + key + "\"";
+  const char* found = strstr(json, pattern.c_str());
+  if (found == nullptr) return "";
+  found = strchr(found, ':');
+  if (found == nullptr) return "";
+  const char* quote = strchr(found, '"');
+  if (quote == nullptr) return "";
+  quote++;
+  const char* end = strchr(quote, '"');
+  if (end == nullptr) return "";
+  return String(quote).substring(0, end - quote);
+}
+
+void relayPulse(uint32_t ms) {
+  digitalWrite(RELAY_PIN, HIGH);
+  relayOffAt = millis() + ms;
+}
+
+void relayTick() {
+  if (relayOffAt != 0 && (int32_t)(millis() - relayOffAt) >= 0) {
+    digitalWrite(RELAY_PIN, LOW);
+    relayOffAt = 0;
+  }
+}
+
+void onTag(const String& raw, const char* typeName) {
+  String tag = raw;
+  tag.trim();
+  tag.toUpperCase();
+  tag.replace(" ", "");
+  tag.replace(":", "");
+  if (tag.length() == 0) return;
+  if (tag == lastTag && (millis() - lastTagAt) < 1500) return;
+  lastTag = tag;
+  lastTagAt = millis();
+  bool allow = tagAllowed(tag);
+  if (allow) {
+    uint32_t pulse = prefs.getUInt("pulse", 3000);
+    relayPulse(pulse);
+    Serial.printf("ПРОХОД %s, реле %u мс\n", tag.c_str(), pulse);
+  } else {
+    Serial.printf("ОТКАЗ %s\n", tag.c_str());
+  }
+  String id = deviceId();
+  if (id.length() == 0) return;
+  String json = String("{\"deviceId\":\"") + id + "\",\"tag\":\"" + tag + "\",\"tagType\":\"" + typeName +
+                "\",\"decision\":\"" + (allow ? "allow" : "deny") + "\",\"source\":\"tag\",\"direction\":\"" +
+                prefs.getString("direction", "UNKNOWN") + "\"}";
+  enqueue("passage", json);
+}
+
+void applyCommand(const DusterMessage& message) {
+  if (strcmp(message.command, "sync_tags") == 0) {
+    replaceTags(message.json);
+    String direction = jsonString(message.json, "direction");
+    if (direction.length() > 0) prefs.putString("direction", direction);
+    long pulse = jsonLong(message.json, "pulseMs");
+    if (pulse > 0) prefs.putUInt("pulse", (uint32_t)pulse);
+    String name = jsonString(message.json, "name");
+    if (name.length() > 0) prefs.putString("name", name);
+    Serial.printf("Список меток: %d, ревизия %ld\n", tagCount(), jsonLong(message.json, "revision"));
+    String id = deviceId();
+    enqueue("synced", String("{\"deviceId\":\"") + id + "\",\"revision\":" + String(jsonLong(message.json, "revision")) +
+                          ",\"firmware\":\"" + FW + "\"}");
+    return;
+  }
+  if (strcmp(message.command, "open") == 0) {
+    long pulse = jsonLong(message.json, "pulseMs");
+    if (pulse <= 0) pulse = prefs.getUInt("pulse", 3000);
+    relayPulse((uint32_t)pulse);
+    Serial.printf("КОМАНДА СЕРВЕРА, реле %ld мс\n", pulse);
+    String id = deviceId();
+    String requestId = jsonString(message.json, "requestId");
+    enqueue("passage", String("{\"deviceId\":\"") + id + "\",\"source\":\"server\",\"decision\":\"allow\",\"requestId\":\"" +
+                                  requestId + "\",\"direction\":\"" + prefs.getString("direction", "UNKNOWN") + "\"}");
+    return;
+  }
+  if (strcmp(message.command, "reset_identity") == 0) {
+    String id = deviceId();
+    enqueue("identity_cleared", String("{\"deviceId\":\"") + id + "\"}");
+    prefs.putString("salt", "");
+    LittleFS.remove("/tags.txt");
+    Serial.println("Сервер стёр комбинацию. После отправки события плата перезагрузится. Затем: salt <цифры>");
+    prefs.putBool("reboot", true);
+  }
+}
+
+void flushEvents() {
+  String id = deviceId();
+  for (int i = 0; i < 4; i++) {
+    if (!pending[i].used) continue;
+    bool sent = link.producerSend(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
+                                  prefs.getUShort("port", SECRET_BROKER_PORT),
+                                  SECRET_INGRESS_ID, SECRET_INGRESS_PASSWORD,
+                                  pending[i].command, pending[i].json);
+    link.disconnect();
+    if (sent) pending[i].used = false;
+    else Serial.printf("Событие %s не ушло\n", pending[i].command);
+  }
+  if (prefs.getBool("reboot", false)) {
+    prefs.putBool("reboot", false);
+    delay(200);
+    ESP.restart();
+  }
+  (void)id;
+}
+
+void pollBroker() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastPoll < 1200) return;
+  lastPoll = millis();
+  String id = deviceId();
+  if (id.length() > 0) {
+    bool ok = link.consumerOnce(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
+                                prefs.getUShort("port", SECRET_BROKER_PORT),
+                                id.c_str(), SECRET_DEVICE_PASSWORD, &incoming);
+    if (ok && incoming.command[0] != 0) {
+      applyCommand(incoming);
+      if (!link.consumerStatus(incoming.id, DBP_STATUS_COMPLETED)) Serial.println("Не удалось подтвердить команду");
+    }
+    link.disconnect();
+    if (ok && millis() - lastBeat > 60000) {
+      lastBeat = millis();
+      enqueue("heartbeat", String("{\"deviceId\":\"") + id + "\",\"mac\":\"" + WiFi.macAddress() + "\",\"firmware\":\"" + FW + "\"}");
+    }
+  }
+  flushEvents();
+}
+
+void printStatus() {
+  Serial.println("---- Rubin ----");
+  Serial.print("MAC ");
+  Serial.println(WiFi.macAddress());
+  String id = deviceId();
+  if (id.length() == 0) Serial.println("Комбинация не задана. Команда: salt <цифры>");
+  else {
+    Serial.print("ID ");
+    Serial.println(id);
+  }
+  Serial.printf("Wi-Fi %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "нет");
+  Serial.printf("Брокер %s:%u\n", prefs.getString("host", SECRET_BROKER_HOST).c_str(), prefs.getUShort("port", SECRET_BROKER_PORT));
+  Serial.printf("Меток %d, сторона %s\n", tagCount(), prefs.getString("direction", "UNKNOWN").c_str());
+}
+
+void handleLine(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+  int space = line.indexOf(' ');
+  String cmd = (space < 0 ? line : line.substring(0, space));
+  String rest = space < 0 ? "" : line.substring(space + 1);
+  rest.trim();
+  cmd.toLowerCase();
+  if (cmd == "help") {
+    Serial.println("salt <цифры>   комбинация для ID");
+    Serial.println("reset          стереть комбинацию");
+    Serial.println("status");
+    Serial.println("wifi <ssid> <пароль>");
+    Serial.println("broker <хост> <порт>");
+    Serial.println("tag <метка>    имитация считывателя");
+    return;
+  }
+  if (cmd == "status") {
+    printStatus();
+    return;
+  }
+  if (cmd == "salt") {
+    if (rest.length() == 0 || rest.length() > 32) {
+      Serial.println("Комбинация — от 1 до 32 цифр");
+      return;
+    }
+    for (unsigned i = 0; i < rest.length(); i++) {
+      if (!isDigit(rest[i])) {
+        Serial.println("Только цифры");
+        return;
+      }
+    }
+    prefs.putString("salt", rest);
+    Serial.println("ID прибора:");
+    Serial.println(deviceId());
+    Serial.println("Введите его в кабинет Rubin. Если ID занят — reset и другая комбинация.");
+    return;
+  }
+  if (cmd == "reset") {
+    prefs.putString("salt", "");
+    LittleFS.remove("/tags.txt");
+    Serial.println("Комбинация стёрта. Задайте новую: salt <цифры>");
+    return;
+  }
+  if (cmd == "wifi") {
+    int cut = rest.indexOf(' ');
+    if (cut <= 0) {
+      Serial.println("Формат: wifi имя пароль");
+      return;
+    }
+    prefs.putString("ssid", rest.substring(0, cut));
+    prefs.putString("pass", rest.substring(cut + 1));
+    Serial.println("Wi-Fi сохранён, перезагрузка");
+    delay(200);
+    ESP.restart();
+  }
+  if (cmd == "broker") {
+    int cut = rest.lastIndexOf(' ');
+    if (cut <= 0) {
+      Serial.println("Формат: broker 192.168.1.10 9092");
+      return;
+    }
+    prefs.putString("host", rest.substring(0, cut));
+    prefs.putUShort("port", (uint16_t)rest.substring(cut + 1).toInt());
+    Serial.println("Брокер сохранён");
+    return;
+  }
+  if (cmd == "tag") {
+    onTag(rest, "rfid");
+    return;
+  }
+  Serial.println("Неизвестная команда. help");
+}
+
+void readWiegand() {
+  portENTER_CRITICAL(&wgMux);
+  int count = wgCount;
+  uint32_t age = micros() - wgLastUs;
+  uint64_t bits = wgBits;
+  if (count > 0 && age > 25000) {
+    wgCount = 0;
+    wgBits = 0;
+    portEXIT_CRITICAL(&wgMux);
+  } else {
+    portEXIT_CRITICAL(&wgMux);
+    return;
+  }
+  if (count != 26 && count != 34) {
+    Serial.printf("Wiegand %d бит, кадр отброшен\n", count);
+    return;
+  }
+  uint32_t data = (uint32_t)((bits >> 1) & (count == 26 ? 0xFFFFFFu : 0xFFFFFFFFu));
+  char text[12];
+  sprintf(text, count == 26 ? "%06X" : "%08X", data);
+  onTag(text, "rfid");
+}
+
+void readRs485() {
+  static String line;
+  while (Serial1.available()) {
+    char ch = (char)Serial1.read();
+    if (ch == '\n' || ch == '\r') {
+      if (line.length() > 0) onTag(line, "qr");
+      line = "";
+    } else if (line.length() < 80) {
+      line += ch;
+    }
+  }
+}
+
+void connectWifi() {
+  String ssid = prefs.getString("ssid", SECRET_WIFI_SSID);
+  String pass = prefs.getString("pass", SECRET_WIFI_PASS);
+  if (ssid.length() == 0) {
+    Serial.println("Wi-Fi не задан. Команда: wifi имя пароль");
+    return;
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.print("Wi-Fi");
+  for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) Serial.println(WiFi.localIP());
+  else Serial.println("Wi-Fi не подключился");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  pinMode(WIEGAND_D0, INPUT_PULLUP);
+  pinMode(WIEGAND_D1, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(WIEGAND_D0), onD0, FALLING);
+  attachInterrupt(digitalPinToInterrupt(WIEGAND_D1), onD1, FALLING);
+  pinMode(RS485_EN, OUTPUT);
+  digitalWrite(RS485_EN, LOW);
+  Serial1.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
+  prefs.begin("rubin", false);
+  if (!prefs.isKey("host")) prefs.putString("host", SECRET_BROKER_HOST);
+  if (!prefs.isKey("port")) prefs.putUShort("port", SECRET_BROKER_PORT);
+  if (!LittleFS.begin(true)) Serial.println("LittleFS не смонтирован");
+  WiFi.mode(WIFI_STA);
+  link.begin(net);
+#if SECRET_TLS_INSECURE
+  net.setInsecure();
+#else
+  net.setCACert(SECRET_CA_PEM);
+#endif
+  connectWifi();
+  printStatus();
+  Serial.println("help — команды");
+}
+
+void loop() {
+  while (Serial.available()) {
+    char ch = (char)Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      handleLine(serialLine);
+      serialLine = "";
+    } else if (serialLine.length() < 120) {
+      serialLine += ch;
+    }
+  }
+  readWiegand();
+  readRs485();
+  relayTick();
+  if (WiFi.status() != WL_CONNECTED && prefs.getString("ssid", SECRET_WIFI_SSID).length() > 0 && millis() - lastWifi > 15000) {
+    lastWifi = millis();
+    connectWifi();
+  }
+  pollBroker();
+}
