@@ -2,8 +2,11 @@
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <LittleFS.h>
+#include <mbedtls/md.h>
 #include <mbedtls/sha256.h>
+#include <time.h>
 
+#include "BlePass.h"
 #include "DusterLink.h"
 #include "Secret.h"
 
@@ -15,7 +18,7 @@ static const int RS485_RX = 18;
 static const int RS485_TX = 17;
 static const int RS485_EN = 21;
 
-static const char* FW = "1.0.0";
+static const char* FW = "1.1.0";
 
 Preferences prefs;
 WiFiClientSecure net;
@@ -33,6 +36,8 @@ uint32_t lastBeat = 0;
 uint32_t lastWifi = 0;
 String lastTag;
 uint32_t lastTagAt = 0;
+bool bleStarted = false;
+char lastBleMac[65] = "";
 
 volatile uint64_t wgBits = 0;
 volatile int wgCount = 0;
@@ -239,6 +244,88 @@ void loadRelay() {
   holdDoor();
 }
 
+String hmacHex(const char* key, const String& message) {
+  uint8_t out[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (info == nullptr || mbedtls_md_setup(&ctx, info, 1) != 0) {
+    mbedtls_md_free(&ctx);
+    return "";
+  }
+  mbedtls_md_hmac_starts(&ctx, (const unsigned char*)key, strlen(key));
+  mbedtls_md_hmac_update(&ctx, (const unsigned char*)message.c_str(), message.length());
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", out[i]);
+  hex[64] = 0;
+  return String(hex);
+}
+
+void reportPassage(const String& tag, const char* typeName, const char* source, bool allow) {
+  String id = deviceId();
+  if (id.length() == 0) return;
+  String json = String("{\"deviceId\":\"") + id + "\",\"tag\":\"" + tag + "\",\"tagType\":\"" + typeName +
+                "\",\"decision\":\"" + (allow ? "allow" : "deny") + "\",\"source\":\"" + source +
+                "\",\"direction\":\"" + prefs.getString("direction", "UNKNOWN") + "\"}";
+  enqueue("passage", json);
+}
+
+void acceptBleToken(const String& token) {
+  int first = token.indexOf('|');
+  int second = token.lastIndexOf('|');
+  if (first <= 0 || second <= first) {
+    Serial.println("BLE: чужой кадр");
+    return;
+  }
+  String expText = token.substring(0, first);
+  String tag = token.substring(first + 1, second);
+  String mac = token.substring(second + 1);
+  mac.toLowerCase();
+  if (mac == lastBleMac) return;
+  time_t now = time(nullptr);
+  if (now < 1700000000) {
+    Serial.println("BLE: нет времени NTP, пропуск отклонён");
+    reportPassage(tag, "qr", "ble", false);
+    return;
+  }
+  long exp = expText.toInt();
+  if (exp < now || exp > now + 60) {
+    Serial.println("BLE: токен просрочен");
+    reportPassage(tag, "qr", "ble", false);
+    return;
+  }
+  String id = deviceId();
+  String expect = hmacHex(SECRET_DEVICE_PASSWORD, id + "\n" + tag + "\n" + expText);
+  if (expect.length() == 0 || expect != mac) {
+    Serial.println("BLE: подпись не сошлась");
+    reportPassage(tag, "qr", "ble", false);
+    return;
+  }
+  strncpy(lastBleMac, mac.c_str(), sizeof(lastBleMac) - 1);
+  lastBleMac[sizeof(lastBleMac) - 1] = 0;
+  bool allow = strcmp(doorMode, "CLOSED") != 0;
+  if (!allow) {
+    Serial.println("ЗАКРЫТО, пропуск с телефона отклонён");
+  } else if (strcmp(doorMode, "OPEN") == 0) {
+    Serial.println("ОТКРЫТО, дверь уже открыта");
+  } else {
+    relayPulse(pulseMs);
+    Serial.printf("ПРОПУСК BLE %s, реле %u мс\n", tag.c_str(), pulseMs);
+  }
+  reportPassage(tag, "qr", "ble", allow);
+}
+
+void ensureBle() {
+  if (bleStarted) return;
+  String id = deviceId();
+  if (id.length() != 10) return;
+  bleStart(id.c_str());
+  bleStarted = true;
+  Serial.printf("BLE RUBIN-%s\n", id.c_str());
+}
+
 void onTag(const String& raw, const char* typeName) {
   String tag = raw;
   tag.trim();
@@ -262,12 +349,7 @@ void onTag(const String& raw, const char* typeName) {
   } else {
     Serial.printf("ОТКАЗ %s\n", tag.c_str());
   }
-  String id = deviceId();
-  if (id.length() == 0) return;
-  String json = String("{\"deviceId\":\"") + id + "\",\"tag\":\"" + tag + "\",\"tagType\":\"" + typeName +
-                "\",\"decision\":\"" + (allow ? "allow" : "deny") + "\",\"source\":\"tag\",\"direction\":\"" +
-                prefs.getString("direction", "UNKNOWN") + "\"}";
-  enqueue("passage", json);
+  reportPassage(tag, typeName, "tag", allow);
 }
 
 void applyCommand(const DusterMessage& message) {
@@ -415,7 +497,11 @@ void printStatus() {
   Serial.printf("Wi-Fi %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "нет");
   Serial.printf("Брокер %s:%u\n", prefs.getString("host", SECRET_BROKER_HOST).c_str(), prefs.getUShort("port", SECRET_BROKER_PORT));
   Serial.printf("Меток %d, сторона %s\n", tagCount(), prefs.getString("direction", "UNKNOWN").c_str());
-  Serial.printf("Режим %s, импульс %u мс, опрос %u мс\n", doorMode, pulseMs, pollMs);
+  Serial.printf("Режим %s, импульс %u мс, опрос %u мс, реле %s\n", doorMode, pulseMs, pollMs, relayInverted ? "инвертировано" : "прямо");
+  if (deviceId().length() == 10) {
+    Serial.print("BLE RUBIN-");
+    Serial.println(deviceId());
+  }
 }
 
 void handleLine(String line) {
@@ -434,6 +520,7 @@ void handleLine(String line) {
     Serial.println("broker <хост> <порт>");
     Serial.println("port <номер>   только порт брокера");
     Serial.println("tag <метка>    имитация считывателя");
+    Serial.println("Телефон открывает дверь по BLE, имя RUBIN-<ID>");
     return;
   }
   if (cmd == "status") {
@@ -569,8 +656,12 @@ void connectWifi() {
     Serial.print(".");
   }
   Serial.println();
-  if (WiFi.status() == WL_CONNECTED) Serial.println(WiFi.localIP());
-  else Serial.println("Wi-Fi не подключился");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(WiFi.localIP());
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+  } else {
+    Serial.println("Wi-Fi не подключился");
+  }
 }
 
 void setup() {
@@ -615,6 +706,9 @@ void loop() {
   readWiegand();
   readRs485();
   relayTick();
+  ensureBle();
+  char bleToken[160];
+  if (blePoll(bleToken, sizeof(bleToken))) acceptBleToken(String(bleToken));
   if (WiFi.status() != WL_CONNECTED && prefs.getString("ssid", SECRET_WIFI_SSID).length() > 0 && millis() - lastWifi > 15000) {
     lastWifi = millis();
     connectWifi();
