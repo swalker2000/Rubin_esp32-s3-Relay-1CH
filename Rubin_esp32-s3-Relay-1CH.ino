@@ -19,7 +19,7 @@ static const char* FW = "1.0.0";
 
 Preferences prefs;
 WiFiClientSecure net;
-DusterLink link;
+DusterLink duster;
 DusterMessage incoming;
 
 String serialLine;
@@ -244,11 +244,11 @@ void flushEvents() {
   String id = deviceId();
   for (int i = 0; i < 4; i++) {
     if (!pending[i].used) continue;
-    bool sent = link.producerSend(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
+    bool sent = duster.producerSend(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
                                   prefs.getUShort("port", SECRET_BROKER_PORT),
                                   SECRET_INGRESS_ID, SECRET_INGRESS_PASSWORD,
                                   pending[i].command, pending[i].json);
-    link.disconnect();
+    duster.disconnect();
     if (sent) pending[i].used = false;
     else Serial.printf("Событие %s не ушло\n", pending[i].command);
   }
@@ -266,20 +266,31 @@ void pollBroker() {
   lastPoll = millis();
   String id = deviceId();
   if (id.length() > 0) {
-    bool ok = link.consumerOnce(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
+    bool ok = duster.consumerOnce(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
                                 prefs.getUShort("port", SECRET_BROKER_PORT),
                                 id.c_str(), SECRET_DEVICE_PASSWORD, &incoming);
     if (ok && incoming.command[0] != 0) {
       applyCommand(incoming);
-      if (!link.consumerStatus(incoming.id, DBP_STATUS_COMPLETED)) Serial.println("Не удалось подтвердить команду");
+      if (!duster.consumerStatus(incoming.id, DBP_STATUS_COMPLETED)) Serial.println("Не удалось подтвердить команду");
     }
-    link.disconnect();
+    duster.disconnect();
     if (ok && millis() - lastBeat > 60000) {
       lastBeat = millis();
       enqueue("heartbeat", String("{\"deviceId\":\"") + id + "\",\"mac\":\"" + WiFi.macAddress() + "\",\"firmware\":\"" + FW + "\"}");
     }
   }
   flushEvents();
+}
+
+bool takePort(const String& text, uint16_t& port) {
+  if (text.length() == 0) return false;
+  for (unsigned i = 0; i < text.length(); i++) {
+    if (!isDigit(text[i])) return false;
+  }
+  long value = text.toInt();
+  if (value < 1 || value > 65535) return false;
+  port = (uint16_t)value;
+  return true;
 }
 
 void printStatus() {
@@ -311,6 +322,7 @@ void handleLine(String line) {
     Serial.println("status");
     Serial.println("wifi <ssid> <пароль>");
     Serial.println("broker <хост> <порт>");
+    Serial.println("port <номер>   только порт брокера");
     Serial.println("tag <метка>    имитация считывателя");
     return;
   }
@@ -355,13 +367,38 @@ void handleLine(String line) {
   }
   if (cmd == "broker") {
     int cut = rest.lastIndexOf(' ');
-    if (cut <= 0) {
-      Serial.println("Формат: broker 192.168.1.10 9092");
+    String host;
+    String portText;
+    if (cut > 0) {
+      host = rest.substring(0, cut);
+      portText = rest.substring(cut + 1);
+    } else {
+      int colon = rest.lastIndexOf(':');
+      if (colon > 0) {
+        host = rest.substring(0, colon);
+        portText = rest.substring(colon + 1);
+      }
+    }
+    host.trim();
+    portText.trim();
+    uint16_t port = 0;
+    if (host.length() == 0 || !takePort(portText, port)) {
+      Serial.println("Формат: broker 192.168.1.10 6063");
       return;
     }
-    prefs.putString("host", rest.substring(0, cut));
-    prefs.putUShort("port", (uint16_t)rest.substring(cut + 1).toInt());
-    Serial.println("Брокер сохранён");
+    prefs.putString("host", host);
+    prefs.putUShort("port", port);
+    Serial.printf("Брокер %s:%u\n", host.c_str(), port);
+    return;
+  }
+  if (cmd == "port") {
+    uint16_t port = 0;
+    if (!takePort(rest, port)) {
+      Serial.println("Формат: port 6063");
+      return;
+    }
+    prefs.putUShort("port", port);
+    Serial.printf("Порт брокера %u\n", port);
     return;
   }
   if (cmd == "tag") {
@@ -443,7 +480,7 @@ void setup() {
   if (!prefs.isKey("port")) prefs.putUShort("port", SECRET_BROKER_PORT);
   if (!LittleFS.begin(true)) Serial.println("LittleFS не смонтирован");
   WiFi.mode(WIFI_STA);
-  link.begin(net);
+  duster.begin(net);
 #if SECRET_TLS_INSECURE
   net.setInsecure();
 #else
