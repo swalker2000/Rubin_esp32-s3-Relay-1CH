@@ -24,6 +24,10 @@ DusterMessage incoming;
 
 String serialLine;
 uint32_t relayOffAt = 0;
+uint32_t pulseMs = 3000;
+uint32_t pollMs = 1200;
+bool relayInverted = false;
+char doorMode[8] = "AUTO";
 uint32_t lastPoll = 0;
 uint32_t lastBeat = 0;
 uint32_t lastWifi = 0;
@@ -166,16 +170,73 @@ String jsonString(const char* json, const char* key) {
   return String(quote).substring(0, end - quote);
 }
 
+bool jsonBool(const char* json, const char* key, bool fallback) {
+  String pattern = String("\"") + key + "\"";
+  const char* found = strstr(json, pattern.c_str());
+  if (found == nullptr) return fallback;
+  found = strchr(found, ':');
+  if (found == nullptr) return fallback;
+  found++;
+  while (*found == ' ') found++;
+  if (strncmp(found, "true", 4) == 0) return true;
+  if (strncmp(found, "false", 5) == 0) return false;
+  return fallback;
+}
+
+void writeDoor(bool open) {
+  digitalWrite(RELAY_PIN, (open != relayInverted) ? HIGH : LOW);
+}
+
+void holdDoor() {
+  if (strcmp(doorMode, "OPEN") == 0) {
+    relayOffAt = 0;
+    writeDoor(true);
+    return;
+  }
+  if (relayOffAt == 0) writeDoor(false);
+}
+
 void relayPulse(uint32_t ms) {
-  digitalWrite(RELAY_PIN, HIGH);
+  if (strcmp(doorMode, "CLOSED") == 0) return;
+  if (strcmp(doorMode, "OPEN") == 0) {
+    relayOffAt = 0;
+    writeDoor(true);
+    return;
+  }
+  writeDoor(true);
   relayOffAt = millis() + ms;
 }
 
 void relayTick() {
+  if (strcmp(doorMode, "OPEN") == 0) {
+    writeDoor(true);
+    return;
+  }
   if (relayOffAt != 0 && (int32_t)(millis() - relayOffAt) >= 0) {
-    digitalWrite(RELAY_PIN, LOW);
+    writeDoor(false);
     relayOffAt = 0;
   }
+}
+
+void setDoorMode(const char* mode) {
+  strncpy(doorMode, mode, sizeof(doorMode) - 1);
+  doorMode[sizeof(doorMode) - 1] = 0;
+  prefs.putString("mode", doorMode);
+  if (strcmp(doorMode, "OPEN") != 0) relayOffAt = 0;
+  holdDoor();
+}
+
+void loadRelay() {
+  relayInverted = prefs.getBool("invert", false);
+  pulseMs = prefs.getUInt("pulse", 3000);
+  pollMs = prefs.getUInt("poll", 1200);
+  if (pollMs < 200) pollMs = 200;
+  String mode = prefs.getString("mode", "AUTO");
+  mode.toUpperCase();
+  if (mode != "AUTO" && mode != "OPEN" && mode != "CLOSED") mode = "AUTO";
+  strncpy(doorMode, mode.c_str(), sizeof(doorMode) - 1);
+  doorMode[sizeof(doorMode) - 1] = 0;
+  holdDoor();
 }
 
 void onTag(const String& raw, const char* typeName) {
@@ -188,11 +249,16 @@ void onTag(const String& raw, const char* typeName) {
   if (tag == lastTag && (millis() - lastTagAt) < 1500) return;
   lastTag = tag;
   lastTagAt = millis();
-  bool allow = tagAllowed(tag);
-  if (allow) {
-    uint32_t pulse = prefs.getUInt("pulse", 3000);
-    relayPulse(pulse);
-    Serial.printf("ПРОХОД %s, реле %u мс\n", tag.c_str(), pulse);
+  bool listed = tagAllowed(tag);
+  bool allow = listed;
+  if (strcmp(doorMode, "CLOSED") == 0) {
+    allow = false;
+    Serial.printf("ЗАКРЫТО %s\n", tag.c_str());
+  } else if (strcmp(doorMode, "OPEN") == 0) {
+    Serial.printf("ОТКРЫТО %s\n", tag.c_str());
+  } else if (allow) {
+    relayPulse(pulseMs);
+    Serial.printf("ПРОХОД %s, реле %u мс\n", tag.c_str(), pulseMs);
   } else {
     Serial.printf("ОТКАЗ %s\n", tag.c_str());
   }
@@ -210,7 +276,10 @@ void applyCommand(const DusterMessage& message) {
     String direction = jsonString(message.json, "direction");
     if (direction.length() > 0) prefs.putString("direction", direction);
     long pulse = jsonLong(message.json, "pulseMs");
-    if (pulse > 0) prefs.putUInt("pulse", (uint32_t)pulse);
+    if (pulse > 0) {
+      pulseMs = (uint32_t)pulse;
+      prefs.putUInt("pulse", pulseMs);
+    }
     String name = jsonString(message.json, "name");
     if (name.length() > 0) prefs.putString("name", name);
     Serial.printf("Список меток: %d, ревизия %ld\n", tagCount(), jsonLong(message.json, "revision"));
@@ -219,15 +288,55 @@ void applyCommand(const DusterMessage& message) {
                           ",\"firmware\":\"" + FW + "\"}");
     return;
   }
-  if (strcmp(message.command, "open") == 0) {
+  if (strcmp(message.command, "settings") == 0) {
+    if (strstr(message.json, "\"inverted\"") != nullptr) {
+      relayInverted = jsonBool(message.json, "inverted", false);
+      prefs.putBool("invert", relayInverted);
+    }
     long pulse = jsonLong(message.json, "pulseMs");
-    if (pulse <= 0) pulse = prefs.getUInt("pulse", 3000);
-    relayPulse((uint32_t)pulse);
-    Serial.printf("КОМАНДА СЕРВЕРА, реле %ld мс\n", pulse);
-    String id = deviceId();
+    if (pulse > 0) {
+      pulseMs = (uint32_t)pulse;
+      prefs.putUInt("pulse", pulseMs);
+    }
+    long poll = jsonLong(message.json, "pollMs");
+    if (poll >= 200) {
+      pollMs = (uint32_t)poll;
+      prefs.putUInt("poll", pollMs);
+    }
+    holdDoor();
+    Serial.printf("Настройки: импульс %u мс, опрос %u мс, при открытой двери реле %s\n",
+                  pulseMs, pollMs, relayInverted ? "разомкнуто" : "замкнуто");
+    return;
+  }
+  if (strcmp(message.command, "mode") == 0) {
+    String mode = jsonString(message.json, "mode");
+    mode.toUpperCase();
+    if (mode != "AUTO" && mode != "OPEN" && mode != "CLOSED") {
+      Serial.println("Неизвестный режим двери");
+      return;
+    }
+    setDoorMode(mode.c_str());
+    Serial.printf("Режим %s\n", doorMode);
+    return;
+  }
+  if (strcmp(message.command, "pass") == 0 || strcmp(message.command, "open") == 0) {
     String requestId = jsonString(message.json, "requestId");
-    enqueue("passage", String("{\"deviceId\":\"") + id + "\",\"source\":\"server\",\"decision\":\"allow\",\"requestId\":\"" +
-                                  requestId + "\",\"direction\":\"" + prefs.getString("direction", "UNKNOWN") + "\"}");
+    const char* decision = "allow";
+    if (strcmp(doorMode, "CLOSED") == 0) {
+      decision = "deny";
+      Serial.println("ЗАКРЫТО, пропуск отклонён");
+    } else if (strcmp(doorMode, "OPEN") == 0) {
+      Serial.println("ОТКРЫТО, дверь уже открыта");
+    } else {
+      long pulse = jsonLong(message.json, "pulseMs");
+      if (pulse <= 0) pulse = pulseMs;
+      relayPulse((uint32_t)pulse);
+      Serial.printf("ПРОПУСК, реле %ld мс\n", pulse);
+    }
+    String id = deviceId();
+    enqueue("passage", String("{\"deviceId\":\"") + id + "\",\"source\":\"server\",\"decision\":\"" + decision +
+                           "\",\"requestId\":\"" + requestId + "\",\"direction\":\"" +
+                           prefs.getString("direction", "UNKNOWN") + "\"}");
     return;
   }
   if (strcmp(message.command, "reset_identity") == 0) {
@@ -262,7 +371,7 @@ void flushEvents() {
 
 void pollBroker() {
   if (WiFi.status() != WL_CONNECTED) return;
-  if (millis() - lastPoll < 1200) return;
+  if (millis() - lastPoll < pollMs) return;
   lastPoll = millis();
   String id = deviceId();
   if (id.length() > 0) {
@@ -306,6 +415,7 @@ void printStatus() {
   Serial.printf("Wi-Fi %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "нет");
   Serial.printf("Брокер %s:%u\n", prefs.getString("host", SECRET_BROKER_HOST).c_str(), prefs.getUShort("port", SECRET_BROKER_PORT));
   Serial.printf("Меток %d, сторона %s\n", tagCount(), prefs.getString("direction", "UNKNOWN").c_str());
+  Serial.printf("Режим %s, импульс %u мс, опрос %u мс\n", doorMode, pulseMs, pollMs);
 }
 
 void handleLine(String line) {
@@ -476,6 +586,7 @@ void setup() {
   digitalWrite(RS485_EN, LOW);
   Serial1.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX);
   prefs.begin("rubin", false);
+  loadRelay();
   if (!prefs.isKey("host")) prefs.putString("host", SECRET_BROKER_HOST);
   if (!prefs.isKey("port")) prefs.putUShort("port", SECRET_BROKER_PORT);
   if (!LittleFS.begin(true)) Serial.println("LittleFS не смонтирован");
