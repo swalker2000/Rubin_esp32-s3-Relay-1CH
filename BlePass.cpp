@@ -1,12 +1,10 @@
 #include "BlePass.h"
 
-#include <string>
-
 #include <Arduino.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
-#include <BLEAdvertisementData.h>
+#include <BLEAdvertising.h>
 
 static const char* SERVICE_UUID = "8d3c7a10-5b2e-4c1a-9f60-1a2b3c4d5e6f";
 static const char* CHAR_UUID = "8d3c7a11-5b2e-4c1a-9f60-1a2b3c4d5e6f";
@@ -38,7 +36,7 @@ void bleStart(const char* deviceId) {
   BLEAdvertising* advertising = BLEDevice::getAdvertising();
   advertising->addServiceUUID(SERVICE_UUID);
   BLEAdvertisementData response;
-  response.setName(std::string(name.c_str()));
+  response.setName(name);
   advertising->setScanResponseData(response);
   advertising->setScanResponse(true);
   advertising->start();

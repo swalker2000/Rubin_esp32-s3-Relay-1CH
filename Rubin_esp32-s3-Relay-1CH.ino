@@ -18,7 +18,7 @@ static const int RS485_RX = 18;
 static const int RS485_TX = 17;
 static const int RS485_EN = 21;
 
-static const char* FW = "1.1.0";
+static const char* FW = "1.2.0";
 
 Preferences prefs;
 WiFiClientSecure net;
@@ -29,6 +29,7 @@ String serialLine;
 uint32_t relayOffAt = 0;
 uint32_t pulseMs = 3000;
 uint32_t pollMs = 1200;
+uint32_t statusMs = 10000;
 bool relayInverted = false;
 char doorMode[8] = "AUTO";
 uint32_t lastPoll = 0;
@@ -236,6 +237,8 @@ void loadRelay() {
   pulseMs = prefs.getUInt("pulse", 3000);
   pollMs = prefs.getUInt("poll", 1200);
   if (pollMs < 200) pollMs = 200;
+  statusMs = prefs.getUInt("status", 10000);
+  if (statusMs < 5000) statusMs = 5000;
   String mode = prefs.getString("mode", "AUTO");
   mode.toUpperCase();
   if (mode != "AUTO" && mode != "OPEN" && mode != "CLOSED") mode = "AUTO";
@@ -272,7 +275,18 @@ void reportPassage(const String& tag, const char* typeName, const char* source, 
   enqueue("passage", json);
 }
 
+void applyStatus(long status) {
+  if (status >= 5000) {
+    statusMs = (uint32_t)status;
+    prefs.putUInt("status", statusMs);
+  }
+}
+
 void acceptBleToken(const String& token) {
+  if (token.indexOf('|') < 0) {
+    onTag(token, "qr", "ble");
+    return;
+  }
   int first = token.indexOf('|');
   int second = token.lastIndexOf('|');
   if (first <= 0 || second <= first) {
@@ -326,7 +340,7 @@ void ensureBle() {
   Serial.printf("BLE RUBIN-%s\n", id.c_str());
 }
 
-void onTag(const String& raw, const char* typeName) {
+void onTag(const String& raw, const char* typeName, const char* source) {
   String tag = raw;
   tag.trim();
   tag.toUpperCase();
@@ -349,7 +363,7 @@ void onTag(const String& raw, const char* typeName) {
   } else {
     Serial.printf("ОТКАЗ %s\n", tag.c_str());
   }
-  reportPassage(tag, typeName, "tag", allow);
+  reportPassage(tag, typeName, source, allow);
 }
 
 void applyCommand(const DusterMessage& message) {
@@ -364,6 +378,7 @@ void applyCommand(const DusterMessage& message) {
     }
     String name = jsonString(message.json, "name");
     if (name.length() > 0) prefs.putString("name", name);
+    applyStatus(jsonLong(message.json, "statusMs"));
     Serial.printf("Список меток: %d, ревизия %ld\n", tagCount(), jsonLong(message.json, "revision"));
     String id = deviceId();
     enqueue("synced", String("{\"deviceId\":\"") + id + "\",\"revision\":" + String(jsonLong(message.json, "revision")) +
@@ -385,6 +400,7 @@ void applyCommand(const DusterMessage& message) {
       pollMs = (uint32_t)poll;
       prefs.putUInt("poll", pollMs);
     }
+    applyStatus(jsonLong(message.json, "statusMs"));
     holdDoor();
     Serial.printf("Настройки: импульс %u мс, опрос %u мс, при открытой двери реле %s\n",
                   pulseMs, pollMs, relayInverted ? "разомкнуто" : "замкнуто");
@@ -453,8 +469,10 @@ void flushEvents() {
 
 void pollBroker() {
   if (WiFi.status() != WL_CONNECTED) return;
-  if (millis() - lastPoll < pollMs) return;
-  lastPoll = millis();
+  bool commandDue = lastPoll == 0 || millis() - lastPoll >= pollMs;
+  bool beatDue = lastBeat == 0 || millis() - lastBeat >= statusMs;
+  if (!commandDue && !beatDue) return;
+  if (commandDue) lastPoll = millis();
   String id = deviceId();
   if (id.length() > 0) {
     bool ok = duster.consumerOnce(prefs.getString("host", SECRET_BROKER_HOST).c_str(),
@@ -465,7 +483,7 @@ void pollBroker() {
       if (!duster.consumerStatus(incoming.id, DBP_STATUS_COMPLETED)) Serial.println("Не удалось подтвердить команду");
     }
     duster.disconnect();
-    if (ok && millis() - lastBeat > 60000) {
+    if (ok && beatDue) {
       lastBeat = millis();
       enqueue("heartbeat", String("{\"deviceId\":\"") + id + "\",\"mac\":\"" + WiFi.macAddress() + "\",\"firmware\":\"" + FW + "\"}");
     }
@@ -497,7 +515,7 @@ void printStatus() {
   Serial.printf("Wi-Fi %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "нет");
   Serial.printf("Брокер %s:%u\n", prefs.getString("host", SECRET_BROKER_HOST).c_str(), prefs.getUShort("port", SECRET_BROKER_PORT));
   Serial.printf("Меток %d, сторона %s\n", tagCount(), prefs.getString("direction", "UNKNOWN").c_str());
-  Serial.printf("Режим %s, импульс %u мс, опрос %u мс, реле %s\n", doorMode, pulseMs, pollMs, relayInverted ? "инвертировано" : "прямо");
+  Serial.printf("Режим %s, импульс %u мс, опрос %u мс, статус %u мс, реле %s\n", doorMode, pulseMs, pollMs, statusMs, relayInverted ? "инвертировано" : "прямо");
   if (deviceId().length() == 10) {
     Serial.print("BLE RUBIN-");
     Serial.println(deviceId());
@@ -599,7 +617,7 @@ void handleLine(String line) {
     return;
   }
   if (cmd == "tag") {
-    onTag(rest, "rfid");
+    onTag(rest, "rfid", "tag");
     return;
   }
   Serial.println("Неизвестная команда. help");
@@ -625,7 +643,7 @@ void readWiegand() {
   uint32_t data = (uint32_t)((bits >> 1) & (count == 26 ? 0xFFFFFFu : 0xFFFFFFFFu));
   char text[12];
   sprintf(text, count == 26 ? "%06X" : "%08X", data);
-  onTag(text, "rfid");
+  onTag(text, "rfid", "tag");
 }
 
 void readRs485() {
@@ -633,7 +651,7 @@ void readRs485() {
   while (Serial1.available()) {
     char ch = (char)Serial1.read();
     if (ch == '\n' || ch == '\r') {
-      if (line.length() > 0) onTag(line, "qr");
+      if (line.length() > 0) onTag(line, "qr", "tag");
       line = "";
     } else if (line.length() < 80) {
       line += ch;
